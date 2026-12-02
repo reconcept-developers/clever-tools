@@ -31,6 +31,11 @@ export const sshCommand = defineCommand({
       aliases: ['c'],
       placeholder: 'command',
     }),
+    interactive: defineOption({
+      name: 'interactive',
+      schema: z.boolean().optional(),
+      description: 'Run the command and connect stdin',
+    }),
     appHome: defineOption({
       name: 'app-home',
       schema: z.boolean().default(false),
@@ -51,11 +56,14 @@ export const sshCommand = defineCommand({
   },
   args: [],
   async handler(options) {
-    const { alias, app: appIdOrName, identityFile, command, appHome, instance } = options;
+    const { alias, app: appIdOrName, identityFile, command, appHome, instance, interactive } = options;
 
     // Interactive sessions get the app ID as their remote command, there is nowhere to inject a `cd`
     if (appHome && command == null) {
       throw new Error('--app-home requires --command');
+    }
+    if (interactive && command == null) {
+      throw new Error('--interactive requires --command');
     }
 
     const { appId, ownerId } = await Application.resolveId(appIdOrName, alias);
@@ -117,6 +125,9 @@ export const sshCommand = defineCommand({
     // -t: force PTY allocation (SSH skips it by default because appId is passed as a command for gateway routing)
     if (command == null) {
       sshParams.push('-t');
+    } else if (interactive && process.stdin.isTTY) {
+      // -tt: force PTY allocation even though ssh's stdin is a pipe in this case
+      sshParams.push('-tt');
     }
     if (identityFile != null) {
       // -i adds the key to the ones ssh may offer, but doesn't guarantee it's the one used
@@ -137,7 +148,7 @@ export const sshCommand = defineCommand({
 
     // Single command mode (piped stdio, gateway noise filtered out)
     const sshProcess = spawn('ssh', sshParams, { stdio: 'pipe' });
-    const result = await runSshCommand({ sshProcess, command, appHome });
+    const result = await runSshCommand({ sshProcess, command, appHome, inStream: interactive ? process.stdin : null });
 
     // process.exitCode instead of process.exit() (or throwing, which ends in one) lets piped output flush before exiting
     if (result.status === 'session-failed') {

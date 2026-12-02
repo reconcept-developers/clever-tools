@@ -27,6 +27,8 @@ const APP_HOME_PREFIX = [
  * @param {import('node:child_process').ChildProcessWithoutNullStreams} args.sshProcess
  * @param {string} args.command - User command; single quotes get shell-escaped.
  * @param {boolean} [args.appHome] - Run the command from `$APP_HOME` instead of the home directory. Defaults to `false`.
+ * @param {NodeJS.ReadableStream | import('node:tty').ReadStream | null} [args.inStream] - Piped to the remote command once
+ *   it runs, keeping the session open until it ends. Put in raw mode if it's a TTY. Defaults to `null` (stdin closed).
  * @param {NodeJS.WritableStream} [args.outStream] - Defaults to `process.stdout`.
  * @param {NodeJS.WritableStream} [args.errStream] - Defaults to `process.stderr`.
  * @returns {Promise<SshCommandResult>} `exitCode` is ssh's exit code (128 + signal number if killed by a signal).
@@ -36,6 +38,7 @@ export async function runSshCommand({
   sshProcess,
   command,
   appHome = false,
+  inStream = null,
   outStream = process.stdout,
   errStream = process.stderr,
 }) {
@@ -43,6 +46,11 @@ export async function runSshCommand({
   sshProcess.stdin.on('error', () => {});
 
   const marker = `__CLEVER_${randomUUID()}__`;
+
+  // With a remote PTY, send the local terminal size
+  if (inStream != null && outStream === process.stdout && process.stdout.isTTY) {
+    sshProcess.stdin.write(`stty rows ${process.stdout.rows} cols ${process.stdout.columns} 2>/dev/null\n`);
+  }
 
   // We can't pass the command directly via `ssh gateway 'cmd'` because appId already occupies
   // the remote command slot (used by the gateway for routing). So we write into stdin and use
@@ -56,12 +64,17 @@ export async function runSshCommand({
   const remoteCommand = appHome ? `${APP_HOME_PREFIX}\n${command}` : command;
   const escapedCommand = remoteCommand.replaceAll("'", "'\\''");
   sshProcess.stdin.write(`exec "$(/bin/sh -c 'command -v bash' || echo /bin/sh)" -l -c '${escapedCommand}'\n`);
-  sshProcess.stdin.end();
+  if (!inStream) {
+    sshProcess.stdin.end();
+  }
 
   // Hold output back until the marker, stream after it: noise on success, the only diagnostics if the session fails before
   // Kept as bytes so multibyte characters split across chunks survive
-  const markerLine = Buffer.from(`${marker}\n`);
+  // A remote PTY turns `\n` into `\r\n`
+  const markerLineN = Buffer.from(`${marker}\n`);
+  const markerLineR = Buffer.from(`${marker}\r\n`);
   let markerReceived = false;
+  let rawModeSet = false;
   let markerSearchBuffer = Buffer.alloc(0);
 
   // Both streams, in arrival order, for the error report.
@@ -79,14 +92,22 @@ export async function runSshCommand({
     }
     markerSearchBuffer = Buffer.concat([markerSearchBuffer, chunk]);
     sshOutput += stdoutDecoder.write(chunk);
-    const idx = markerSearchBuffer.indexOf(markerLine);
-    if (idx !== -1) {
+    const match = findMarker(markerSearchBuffer, markerLineN) || findMarker(markerSearchBuffer, markerLineR);
+    if (match) {
       markerReceived = true;
-      const rest = markerSearchBuffer.subarray(idx + markerLine.length);
+      const rest = markerSearchBuffer.subarray(match);
       if (rest.length > 0) {
         outStream.write(rest);
       }
       markerSearchBuffer = Buffer.alloc(0);
+      if (inStream != null) {
+        // Raw mode: disable local echo and send keystrokes to remote
+        if ('isTTY' in inStream && inStream.isTTY && 'setRawMode' in inStream) {
+          inStream.setRawMode(true);
+          rawModeSet = true;
+        }
+        inStream.pipe(sshProcess.stdin);
+      }
     }
   });
 
@@ -103,6 +124,15 @@ export async function runSshCommand({
   const { code, signal } = await new Promise((resolve, reject) => {
     sshProcess.on('error', reject);
     sshProcess.on('close', (code, signal) => resolve({ code, signal }));
+  }).finally(() => {
+    if (inStream != null) {
+      // Disconnect the stdin pipe so the process can exit
+      inStream.unpipe(sshProcess.stdin);
+      inStream.pause();
+      if (rawModeSet && 'setRawMode' in inStream) {
+        inStream.setRawMode(false);
+      }
+    }
   });
 
   // Keep the ssh exit code, and never report success for a session killed by a signal
@@ -112,4 +142,9 @@ export async function runSshCommand({
   }
   sshOutput += stdoutDecoder.end() + stderrDecoder.end();
   return { status: 'session-failed', exitCode, sshOutput: sshOutput.trim() };
+}
+
+const findMarker = (buf, marker) => {
+  const idx = buf.indexOf(marker);
+  return idx === -1 ? 0 : idx + marker.length;
 }
