@@ -84,7 +84,7 @@
     "@eslint/compat": "2.1.1",
     "@types/mime-types": "3.0.1",
     "@types/picomatch": "4.0.3",
-    "@yao-pkg/pkg": "6.24.0",
+    "@yao-pkg/pkg": "6.27.0",
     "esbuild": "0.28.2",
     "eslint": "9.39.1",
     "globals": "17.12.0",
